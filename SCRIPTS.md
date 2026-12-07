@@ -21,6 +21,9 @@ training itself is the only script outside it: `~/ma_explore/train.sh`.
 | `run_rviz.sh AGENT [PREFIX]` | RViz for one robot; goals with "2D Goal Pose". | `run_slam.sh --nav` (or `--grid`) |
 | `run_teleop.sh AGENT` | Drive one robot from the keyboard (opens RViz too). | `run_slam.sh --teleop` |
 | `run_robot_explore.sh AGENT ...` | Exploration with the planners on the PC, with a live view. Needs `~/ma_explore`. | `run_slam.sh --nav` (several robots: `--nav --ma-frames`) |
+| `set_clock.sh ["YYYY-MM-DD HH:MM:SS"]` | Robot. Set this robot's clock (NTP, else a web server's time, else by hand). Every lab day, first, before building. | — |
+| `sync_robot_clock.sh USER@IP ...` | PC. Set the robots' clocks to the PC's over ssh (when the PC can reach them). | — |
+| `record_robot_test.sh BAG AGENT ...` | Record Vicon ground truth and each robot's SLAM pose (small topics only). See `docs/real_robot_test_vicon.md`. | `run_slam.sh --explore ...` |
 
 ## Simulation (Isaac Sim, on the PC; ROS domain 31)
 

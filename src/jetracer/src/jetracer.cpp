@@ -2,6 +2,8 @@
  * ROS2 C++ node bridging serial communication with JetRacer controller.
  */
 #include <atomic>
+#include <cmath>
+#include <cstdlib>
 #include <chrono>
 #include <iostream>
 #include <mutex>
@@ -48,6 +50,14 @@ public:
     port_name_ = this->declare_parameter("port_name", "/dev/ttyACM0");
     publish_tf_ = this->declare_parameter("publish_odom_transform", true);
     agent_name_ = this->declare_parameter("agent_name", "agent_0");
+    // Reversal dwell: before the drive changes direction, hold it at zero until the wheels have
+    // (nearly) stopped, at least reverse_dwell_s and at most reverse_dwell_max_s. Lab, 3 Dec 2026:
+    // agent_0's motor board dropped off USB 25 times, 68% of them within 1 s of a direction change
+    // (11% expected by chance); 91% of its reversals went straight from forward to reverse.
+    // A reversal at speed is the motors' biggest current surge. 0 turns it off.
+    reverse_dwell_s_     = declareNumber("reverse_dwell_s", 0.3);
+    reverse_dwell_max_s_ = declareNumber("reverse_dwell_max_s", 0.8);
+    reverse_stop_speed_  = (int)declareNumber("reverse_stop_speed", 3);   // |lvel|,|rvel| (board units)
 
     // Open serial port. If the board is missing, keep running: the reader
     // thread retries every second, and the heartbeat says false meanwhile, so
@@ -63,6 +73,9 @@ public:
                    port_name_.c_str(), err.c_str());
     }
     last_rx_ = std::chrono::steady_clock::now();
+    if (reverse_dwell_s_ > 0.0)
+      RCLCPP_INFO(this->get_logger(), "Reversal dwell: a change of direction waits at zero %.2f-%.2f s "
+                  "for the wheels to stop (reverse_dwell_s:=0 turns it off)", reverse_dwell_s_, reverse_dwell_max_s_);
 
     // Publishers & TF
     imu_pub_  = this->create_publisher<sensor_msgs::msg::Imu>(agent_name_ + "/imu", 10);
@@ -112,6 +125,17 @@ public:
   }
 
 private:
+  // A number parameter that takes 0 as well as 0.0 (a plain double parameter rejects reverse_dwell_s:=0).
+  double declareNumber(const std::string &name, double def) {
+    rcl_interfaces::msg::ParameterDescriptor d;
+    d.dynamic_typing = true;
+    const rclcpp::ParameterValue v = this->declare_parameter(name, rclcpp::ParameterValue(def), d);
+    if (v.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) return (double)v.get<int64_t>();
+    if (v.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) return v.get<double>();
+    RCLCPP_WARN(this->get_logger(), "%s: not a number; using %g", name.c_str(), def);
+    return def;
+  }
+
   bool openPort(std::string &err) {
     try {
       serial_.open(port_name_);
@@ -205,7 +229,46 @@ private:
     if ((tnow - last_cmd_time_).seconds() > 1.0) {
       x_ = y_ = yaw_ = 0.0;
     }
-    if (port_ok_) writeVelocity();
+    if (!port_ok_) return;
+    const double want = x_;
+    x_ = reversalGuard(want);
+    writeVelocity();
+    x_ = want;                              // the command itself is kept; only what is sent waits
+  }
+
+  // The drive speed to send now: `want`, or 0 while a direction change waits for the wheels to stop
+  // (see reverse_dwell_s). Caller holds serial_mx_.
+  double reversalGuard(double want) {
+    if (reverse_dwell_s_ <= 0.0) return want;
+    const auto now = std::chrono::steady_clock::now();
+    const int dir = want > kStill ? 1 : (want < -kStill ? -1 : 0);
+    if (dir == 0) {                                        // a stop: the wheels wind down
+      if (moving_dir_ != 0) {
+        if (!dwelling_) { dwelling_ = true; dwell_start_ = now; }
+        if (wheelsStopped(now)) { moving_dir_ = 0; dwelling_ = false; }
+      }
+      return want;
+    }
+    if (moving_dir_ == 0 || dir == moving_dir_) {          // starting, or carrying on
+      moving_dir_ = dir;
+      dwelling_ = false;
+      return want;
+    }
+    // A direction change: zero until the wheels have stopped (time already spent at zero counts).
+    if (!dwelling_) { dwelling_ = true; dwell_start_ = now; }
+    if (!wheelsStopped(now)) return 0.0;
+    moving_dir_ = dir;
+    dwelling_ = false;
+    return want;
+  }
+
+  // Held at zero long enough: at least reverse_dwell_s and the wheels nearly still, or
+  // reverse_dwell_max_s in any case (wheel speeds missing or noisy).
+  bool wheelsStopped(std::chrono::steady_clock::time_point now) const {
+    const double held = std::chrono::duration<double>(now - dwell_start_).count();
+    if (held >= reverse_dwell_max_s_) return true;
+    if (held < reverse_dwell_s_) return false;
+    return std::abs(lvel_.load()) <= reverse_stop_speed_ && std::abs(rvel_.load()) <= reverse_stop_speed_;
   }
 
   // Caller holds serial_mx_.
@@ -339,8 +402,8 @@ private:
     for(int i=0; i<4; ++i) {
       int16_t raw = (data[34+2*i]<<8)|(data[35+2*i]);
       std_msgs::msg::Int32 msg; msg.data = raw;
-      if(i==0) lvel_pub_->publish(msg);
-      if(i==1) rvel_pub_->publish(msg);
+      if(i==0) { lvel_pub_->publish(msg); lvel_ = raw; }
+      if(i==1) { rvel_pub_->publish(msg); rvel_ = raw; }
       if(i==2) lset_pub_->publish(msg);
       if(i==3) rset_pub_->publish(msg);
     }
@@ -354,6 +417,14 @@ private:
   std::string agent_name_;
 
   double x_{0}, y_{0}, yaw_{0};            // guarded by serial_mx_ (written by cmdVelCallback too)
+  // Reversal dwell (reversalGuard), guarded by serial_mx_; wheel speeds from the reader thread.
+  static constexpr double kStill = 0.005;  // m/s: below this the command counts as stop
+  double reverse_dwell_s_{0.3}, reverse_dwell_max_s_{0.8};
+  int reverse_stop_speed_{3};
+  int moving_dir_{0};                      // direction last sent (+1 forward, -1 back, 0 stopped)
+  bool dwelling_{false};
+  std::chrono::steady_clock::time_point dwell_start_{};
+  std::atomic<int> lvel_{0}, rvel_{0};
   std::mutex serial_mx_;                    // writes, close and reopen (the reader thread reads without it)
   std::atomic<bool> port_ok_{false};
   std::atomic<bool> ever_open_{false};    // the board was open once (lost vs never found)

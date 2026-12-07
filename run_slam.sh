@@ -52,6 +52,7 @@
 #                velocity commands, driver heartbeat, SLAM metrics, provisional flag, Jetson load,
 #                the planner's goals, actions and status (no images, no point clouds)
 #   planner/     with --explore: the planner's decisions, tracking-loss events and stall snapshots
+#                (written there directly; without the run record they go to ~/result/ma_explore_robot/)
 # Stop with one Ctrl-C and wait for "run saved" (stopping the nodes and packing take a few seconds).
 #
 # Examples:
@@ -206,6 +207,22 @@ echo "Exploration: $EXPLORE${EXPLORE_TEAM:+ (team: $EXPLORE_TEAM)}"
 echo "TF frames: $([ "$MA_FRAMES" = "true" ] && echo "prefixed ($AGENT_NAME/map_nav, ...)" || echo "plain (map_nav, ...)")"
 [ "$NAV" = "true" ] && echo "  Nav2 starts once the floor is calibrated (keep the floor in view, a few seconds)."
 
+# ROS 2 sends from a background thread instead of from inside the publishing thread. Lab, 2 Dec 2026:
+# with a team on one Wi-Fi the send buffer filled, every publish in the SLAM node blocked, and tracking
+# fell from 16 to 6 frames per second; with this (3 Dec) it stayed at 12-17. Set it to SYNCHRONOUS
+# by hand to get the old behaviour.
+export RMW_FASTRTPS_PUBLICATION_MODE="${RMW_FASTRTPS_PUBLICATION_MODE:-ASYNCHRONOUS}"
+echo "DDS publication mode: $RMW_FASTRTPS_PUBLICATION_MODE"
+
+# The robots have no time server in the lab: their clocks drift hours apart and were seen going
+# backwards between days, which names the runs with the wrong date and breaks lining them up with the
+# PC's recordings. Say so (set_clock.sh on the robot sets it; a clock set from a web server or by hand
+# stays unsynchronized for timedatectl).
+if command -v timedatectl >/dev/null && timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -qx no; then
+    echo "NOTE: no time server: this robot's clock says $(date '+%Y-%m-%d %H:%M:%S'). If that is not the PC's time," >&2
+    echo "      stop and run ./set_clock.sh here first (or ./sync_robot_clock.sh $(whoami)@<this robot's IP> on the PC)." >&2
+fi
+
 colcon build --packages-select orb_slam3 --cmake-clean-cache
 if [ "$EXPLORE" = "true" ]; then colcon build --packages-select ma_explore_ros; fi
 source install/setup.bash
@@ -311,7 +328,6 @@ RUN_NAME="$(date +%Y%m%d_%H%M%S)_${AGENT_NAME}"
 RUNS_DIR="${RESULT_DIR:-$HOME/result}/runs"
 RUN_DIR="$RUNS_DIR/$RUN_NAME"
 mkdir -p "$RUN_DIR/eval" "$RUN_DIR/ros_log"
-START_MARK="$RUN_DIR/.start"; touch "$START_MARK"
 {
     echo "run: $RUN_NAME"
     echo "command: $0 $ORIG_ARGS"
@@ -347,6 +363,7 @@ if [ -n "$FREE_MB" ] && [ "$FREE_MB" -lt 2048 ]; then
          "delete old runs in $RUNS_DIR or ~/result" >&2
 fi
 export MA_NEW_EVAL_DIR="$RUN_DIR/eval"
+[ "$EXPLORE" = "true" ] && LAUNCH_ARGS+=(explore_out:="$RUN_DIR/planner")   # the planner writes straight into the record
 export ROS_LOG_DIR="$RUN_DIR/ros_log"
 
 # The small topics (no images, no point clouds). Not compressed while recording: per-message zstd
@@ -390,12 +407,12 @@ trap '' INT                     # from here on, finish the record whatever is pr
 kill -INT $BAG_PID 2>/dev/null
 for i in $(seq 1 20); do kill -0 $BAG_PID 2>/dev/null || break; sleep 0.5; done
 echo "end: $(date -Iseconds)  ($(date +%s.%N))" >> "$RUN_DIR/info.txt"
-# the planner's own folder (explore.launch.py writes it to ~/result/ma_explore_robot/DATE_AGENT)
-if [ "$EXPLORE" = "true" ]; then
-    P=$(find "$HOME/result/ma_explore_robot" -maxdepth 1 -type d -name "*_$AGENT_NAME" -newer "$START_MARK" 2>/dev/null | sort | tail -1)
-    [ -n "$P" ] && cp -r "$P" "$RUN_DIR/planner"
+# The planner wrote its folder into the record itself (explore_out above). It used to be looked up
+# afterwards as the newest ~/result/ma_explore_robot/*_AGENT, which picked the day before's when the
+# robot's clock had gone backwards (lab, 3 Dec 2026).
+if [ "$EXPLORE" = "true" ] && [ ! -d "$RUN_DIR/planner" ]; then
+    echo "[run_slam] note: the planner wrote no log folder ($RUN_DIR/planner)" >&2
 fi
-rm -f "$START_MARK"
 tar czf "$RUNS_DIR/$RUN_NAME.tgz" -C "$RUNS_DIR" "$RUN_NAME"
 {
     echo

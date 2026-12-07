@@ -82,13 +82,15 @@ class RobotView(Node):
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         for a in self.agents:
-            self.create_subscription(OccupancyGrid, f'/{a}/map', lambda m, a=a: self.own.__setitem__(a, m), latched)
+            # the robot's cropped, slower copy of its grid, meant for other computers (the full /<agent>/map
+            # is for its own Nav2: three copies of it over the Wi-Fi stalled the robots, lab 2 Dec 2026)
+            self.create_subscription(OccupancyGrid, f'/{a}/map_team', lambda m, a=a: self.own.__setitem__(a, m), latched)
             self.create_subscription(OccupancyGrid, f'/ma_explore/{a}/known_map',
                                      lambda m, a=a: self.known.__setitem__(a, m), latched)
             self.create_subscription(Odometry, f'/{a}/orb_slam3/odom', lambda m, a=a: self.on_odom(a, m), 10)
             self.create_subscription(String, f'/ma_explore/{a}/action', lambda m, a=a: self.on_action(a, m), latched)
             self.create_subscription(Float64MultiArray, f'/{a}/orb_slam3/slam_metrics',
-                                     lambda m, a=a: self.slam[a].__setitem__('track', int(m.data[1]) if len(m.data) > 1 else None), 10)
+                                     lambda m, a=a: self.on_metrics(a, m), 10)
             self.create_subscription(Bool, f'/{a}/orb_slam3/provisional', lambda m, a=a: self.on_prov(a, m), latched)
             self.create_subscription(Bool, f'/{a}/orb_slam3/test_blind',
                                      lambda m, a=a: self.slam[a].__setitem__('blind', m.data), 10)
@@ -108,6 +110,11 @@ class RobotView(Node):
             if tr and sl['prov']:
                 sl['prov_d'] += math.hypot(x - tr[-1][0], y - tr[-1][1])
             tr.append((x, y, sl['prov']))
+
+    def on_metrics(self, a, m):
+        sl = self.slam[a]
+        sl['track'] = int(m.data[1]) if len(m.data) > 1 else None
+        sl['metrics_t'] = time.monotonic()
 
     def on_prov(self, a, m):
         sl = self.slam[a]
@@ -129,10 +136,19 @@ class RobotView(Node):
             return ('CAMERA BLINDED (test): TRACKING LOST',
                     'car held still by the safety gate; the planner backs up', '#d63a2f')
         if not fresh:
+            age = now - sl['pose_t']
+            since = f'{age:.0f} s' if age < 1e6 else 'start'
+            if now - sl.get('metrics_t', -1e9) >= 1.0:
+                # Nothing at all arrives from the robot: this computer cannot tell what SLAM is doing.
+                # (Lab, 2 Dec 2026: a full Wi-Fi queue looked like 'tracking lost' here while the
+                # robot tracked fine.)
+                return (f'NO DATA from {a} for {since}',
+                        'Wi-Fi delay or the robot stopped; its SLAM state is unknown here', '#8a8a8a')
             if sl['track'] == 2:
+                # SLAM tracks, but the node sends no pose: a new map after a loss, not placed yet.
                 return ('TRACKING LOST: new SLAM map, not placed yet',
-                        'no pose until it has 300 points and 1 s of tracking', '#d63a2f')
-            return 'TRACKING LOST', 'no SLAM pose: the car is held still', '#d63a2f'
+                        f'no pose for {since}; placed once it has 300 points and 1 s of tracking', '#d63a2f')
+            return 'TRACKING LOST', f'no SLAM pose for {since}: the car is held still', '#d63a2f'
         if sl['prov']:
             return ('PROVISIONAL MAP (placed by odometry)',
                     f"{now - sl['prov_on']:.0f} s, {sl['prov_d']:.1f} m in it; not shared; waiting for the merge",

@@ -132,7 +132,7 @@ node, plus whatever the flags add.
 | `--imu` / `--imu-auto` / `--no-imu` | RGB-D-inertial (`--imu`), inertial only if the settings file has `IMU.T_b_c1` (`--imu-auto`), or plain RGB-D (`--no-imu`, the default; inertial initialisation drifts while standing still). |
 | `--save` | Also save every keyframe's RGB, depth and final pose as a `slam_00N` dataset under `$RESULT_DIR` (default `~/result`), for offline reconstruction. |
 | `--monitor`, `--monitor-rate HZ` | Also run the Jetson hardware monitor (`/<agent>/jetson/metrics`: CPU, GPU, RAM, power, temperatures), default 2 Hz. |
-| `--grid` | Occupancy grid from depth for planning (`/<agent>/map`). See [§7](#7-how-the-occupancy-grid-works). |
+| `--grid` | Occupancy grid from depth for planning (`/<agent>/map`; a cropped, slower copy for other computers on `/<agent>/map_team`). See [§7](#7-how-the-occupancy-grid-works). |
 | `--teleop` | Single robot: publish a small gray camera view (`/<agent>/orb_slam3/gray`, 320×240, 5 Hz, about 0.35 MB/s) and start the motor driver, so `run_teleop.sh` on the PC can drive the car. |
 | `--nav` | Single robot: grid + Nav2 (car planner and controller) + motor driver; the robot's position comes from SLAM. Goals from RViz. See [§8](#8-how-navigation-works). |
 | `--nav-wheels` | Like `--nav`, but the position comes from wheel odometry, corrected by SLAM. |
@@ -363,6 +363,7 @@ What `run_slam.sh` (and, without camera and driver, `run_sim_slam.sh`) runs.
 | `nav_bridge` | `true` | provisional maps after a tracking loss (`--no-bridge`: `false`) |
 | `teleop_driver` | `true` | start the motor driver with teleop/nav (`run_slam.sh` sets `false` when another script already runs one) |
 | `port_name` | `/dev/ttyACM0` | motor board serial port |
+| `explore_out` | `` | with `explore`: the planner's log folder (`run_slam.sh` puts it in the run record; default `~/result/ma_explore_robot/DATE_AGENT`) |
 | `camera` | `true` | start the RealSense driver (`false` in simulation) |
 | `extra_params` | `` | a YAML file of SLAM node parameters applied last (the simulation uses it for its camera position) |
 | `sigterm_timeout`, `sigkill_timeout` | `300`, `60` | how long Ctrl-C waits for the final bundle adjustment and exports |
@@ -371,6 +372,16 @@ With `nav:=true` it also starts the Nav2 nodes (planner, controller, velocity
 smoother, behaviours, BT navigator, lifecycle manager) itself, in the robot's
 namespace but on the global `/tf`. Nav2's own `navigation_launch.py` would
 move TF into the namespace, where nothing publishes it.
+The lifecycle manager gives each node 20 s to come up (`bond_timeout`; 4 s aborted
+the bringup on a busy Jetson). The launch prints `[nav2] AGENT: Nav2 is up` once all
+nodes are active, and a block of `!!!` lines if the bringup failed or nothing was
+heard after 90 s: then the car cannot follow paths, and the run should be restarted.
+
+The motor driver (`jetracer`) holds the drive at zero before a change of direction
+until the wheels have stopped: at least `reverse_dwell_s` (0.3 s), at most
+`reverse_dwell_max_s` (0.8 s), wheel speeds at or below `reverse_stop_speed` (3,
+board units). `reverse_dwell_s:=0` turns it off. (Lab, 3 Dec 2026: agent_0's board
+dropped off USB 25 times, mostly right after a direction change.)
 
 ### `jetracer_sim/launch/sim.launch.py`
 
@@ -425,6 +436,7 @@ JetRacer.
 | `grid.occupied_logodds`, `grid.free_logodds` | 1.0, -0.3 | thresholds (occupied needs two hits) |
 | `grid.map_margin` | 2.0 m | unknown margin around what was seen |
 | `grid.map_half_size` | 0 (10 with `nav`) | the map covers at least ±this around the start |
+| `grid.team_map_period`, `grid.team_map_margin` | 2.0 s, 0.5 m | `/<agent>/map_team`: the same map cropped to what was seen plus this margin, at most this often, for other computers (teammates' planners, the PC's view and recorder); < 0: off. `/<agent>/map` stays the full map for this robot's own Nav2 |
 | `grid.nominal_camera_height` | 0.05 m | sanity check for the floor fit |
 | `grid.mount_from_params`, `grid.camera_height`, `grid.camera_pitch_deg`, `grid.camera_roll_deg` | false, 0.05, 0, 0 | skip the floor fit and use these instead |
 | `grid.camera_forward`, `grid.camera_left` | 0.21, 0.0 m | camera position relative to the rear axle (the robot's reference point) |

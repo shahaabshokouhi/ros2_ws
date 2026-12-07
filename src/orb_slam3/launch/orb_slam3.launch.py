@@ -4,7 +4,8 @@ import tempfile
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction, RegisterEventHandler, TimerAction
+from launch.event_handlers import OnProcessIO
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -112,6 +113,8 @@ def generate_launch_description():
         DeclareLaunchArgument('explore_policy', default_value='',
                               description='With explore: the policy file (default ma_explore_ros policy/policy.pt)'),
         DeclareLaunchArgument('explore_device', default_value='cpu'),
+        DeclareLaunchArgument('explore_out', default_value='',
+                              description='With explore: the planner\'s log folder (default ~/result/ma_explore_robot/DATE_AGENT)'),
         DeclareLaunchArgument('explore_mission_s', default_value='0',
                               description='With explore: the mission length in s (0: the time input counts decisions)'),
         DeclareLaunchArgument(
@@ -355,6 +358,7 @@ def launch_nodes(context):
                               'policy': LaunchConfiguration('explore_policy').perform(context),
                               'device': LaunchConfiguration('explore_device').perform(context),
                               'mission_s': LaunchConfiguration('explore_mission_s').perform(context),
+                              'out_dir': LaunchConfiguration('explore_out').perform(context),
                               'expect_driver': str(bool((teleop or nav) and teleop_driver)).lower(),
                               'frames': 'prefixed' if frame_prefix else 'plain'}.items()))
 
@@ -380,6 +384,28 @@ def nav2_nodes(agent, frame_prefix=''):
     with open(params, 'w') as f:
         f.write(text)
 
+    # Nav2's bringup result, loud: on 2 Dec 2026 agent_1's bringup aborted (one node was late), a line
+    # in the scroll said so, and the run went on with a car that could only back up.
+    lifecycle = Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
+                     name='lifecycle_manager_navigation', namespace=agent, output='screen',
+                     parameters=[params])
+    state = {'said': False}
+
+    def banner(text):
+        bar = '!' * 78
+        return f'\n{bar}\n!!! {text}\n{bar}'
+
+    def on_io(event):
+        text = event.text.decode(errors='replace')
+        if 'Managed nodes are active' in text and not state['said']:
+            state['said'] = True
+            return [LogInfo(msg=f'[nav2] {agent}: Nav2 is up (all nodes active)')]
+        if 'Aborting bringup' in text or 'Failed to bring up' in text:
+            state['said'] = True
+            return [LogInfo(msg=banner(f'NAV2 BRINGUP OF {agent} FAILED: the car cannot drive (path following is '
+                                       'off). Stop with Ctrl-C and start again.'))]
+        return None
+
     def nav_node(pkg, exe, remaps=()):
         return Node(package=pkg, executable=exe, name=exe, namespace=agent,
                     output='screen', parameters=[params], remappings=list(remaps))
@@ -393,7 +419,10 @@ def nav2_nodes(agent, frame_prefix=''):
                  [('cmd_vel', 'cmd_vel_nav'), ('cmd_vel_smoothed', 'cmd_vel_gate_in')]),
         nav_node('nav2_behaviors', 'behavior_server', [('cmd_vel', 'cmd_vel_gate_in')]),
         nav_node('nav2_bt_navigator', 'bt_navigator'),
-        Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
-             name='lifecycle_manager_navigation', namespace=agent, output='screen',
-             parameters=[params]),
+        lifecycle,
+        RegisterEventHandler(OnProcessIO(target_action=lifecycle, on_stdout=on_io, on_stderr=on_io)),
+        # Nothing heard at all (e.g. a node that never answers): say so too.
+        TimerAction(period=90.0, actions=[OpaqueFunction(function=lambda ctx: [] if state['said'] else [
+            LogInfo(msg=banner(f'NAV2 OF {agent} NOT ACTIVE after 90 s ("Managed nodes are active" never came): '
+                               'the car cannot drive. Stop with Ctrl-C and start again.'))])]),
     ]

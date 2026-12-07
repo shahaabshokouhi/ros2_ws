@@ -53,7 +53,11 @@ def setup(context):
     frames = get('frames')
     if frames not in ('plain', 'prefixed'):
         raise RuntimeError("frames must be plain or prefixed")
-    out = os.path.join(os.path.expanduser(get('out')), datetime.datetime.now().strftime('%Y%m%d_%H%M%S') + f'_{agent}')
+    # out_dir: exactly this folder (run_slam.sh: inside the run record). Otherwise a new DATE_TIME_AGENT folder
+    # in out. Lab, 3 Dec 2026: run_slam.sh used to look for the newest such folder afterwards, and with
+    # the robot's clock gone backwards it copied the day before's.
+    out = os.path.expanduser(get('out_dir')) or \
+        os.path.join(os.path.expanduser(get('out')), datetime.datetime.now().strftime('%Y%m%d_%H%M%S') + f'_{agent}')
     return [Node(
         package='ma_explore_ros', executable='planner', name=f'ma_explore_planner_{agent}', output='screen',
         parameters=[{'agent': agent, 'agents': agents, 'policy': policy, 'device': get('device'),
@@ -78,5 +82,6 @@ def generate_launch_description():
         DeclareLaunchArgument('mission_s', default_value='0'),   # s; the policy's time input (0: counts decisions)
         DeclareLaunchArgument('expect_driver', default_value='false'),   # the base driver runs: its heartbeat must come
         DeclareLaunchArgument('out', default_value='~/result/ma_explore_robot'),
+        DeclareLaunchArgument('out_dir', default_value=''),     # exact folder for this run (overrides out)
         OpaqueFunction(function=setup),
     ])

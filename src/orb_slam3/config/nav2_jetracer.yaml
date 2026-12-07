@@ -292,5 +292,7 @@
 /__AGENT__/lifecycle_manager_navigation:
   ros__parameters:
     autostart: true
-    bond_timeout: 4.0
+    bond_timeout: 20.0                  # s each node may take to come up. 4 s aborted the bringup on a busy
+                                        # Jetson (lab, 2 Dec 2026: bt_navigator was late, velocity_smoother never
+                                        # started, the car only ever backed up); 20 s worked on 3 Dec.
     node_names: ["controller_server", "planner_server", "behavior_server", "bt_navigator", "velocity_smoother"]

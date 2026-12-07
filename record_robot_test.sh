@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PC (Vicon/base station). Record the three-robot real-world test data, including
+# PC (Vicon/base station). Record the robots' real-world test data, including
 # Vicon ground truth, into a new rosbag folder under the run's result directory.
 #
 # Usage:
@@ -50,11 +50,14 @@ if [[ -e "$OUTPUT_DIR" ]]; then
     exit 2
 fi
 
-TOPICS=(/tf /tf_static)
+# Only what crosses the Wi-Fi cheaply: each robot records its own full map, TF and sensor topics in its
+# run record (run_slam.sh). Lab, 2 Dec 2026: this recorder pulling every robot's full map and /tf over the
+# Wi-Fi was part of the traffic that stalled the robots; the grid here is the small map_team copy.
+TOPICS=(/tf_static)
 VICON_TOPICS=()
 for agent in "${AGENTS[@]}"; do
     TOPICS+=(
-        "/$agent/map"
+        "/$agent/map_team"
         "/$agent/orb_slam3/odom"
         "/$agent/orb_slam3/slam_metrics"
         "/$agent/orb_slam3/ma_links"

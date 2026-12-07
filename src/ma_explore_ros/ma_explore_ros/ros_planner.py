@@ -306,7 +306,10 @@ class Planner(Node):
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         for a in self.agents:
-            self.create_subscription(OccupancyGrid, f'/{a}/map', lambda m, a=a: self.on_grid(a, m), latched)
+            # A teammate's grid comes over the Wi-Fi: its cropped, slower copy (map_team; lab, 2 Dec 2026, the
+            # full 20 x 20 m maps were a large share of the traffic that stalled the robots). Mine is local.
+            self.create_subscription(OccupancyGrid, f'/{a}/map' if a == self.me else f'/{a}/map_team',
+                                     lambda m, a=a: self.on_grid(a, m), latched)
             self.create_subscription(Odometry, f'/{a}/orb_slam3/odom', lambda m, a=a: self.on_odom(a, m), 10)
             if a != self.me:
                 self.create_subscription(PointStamped, f'/ma_explore/{a}/goal',

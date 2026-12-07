@@ -145,6 +145,9 @@ struct GridParams {
     double mapHalfSize       = 0.0;    // the map covers at least +-this around the start (m);
                                        // with Nav2 treating unknown as free, goals anywhere
                                        // in it are plannable from the first second
+    double teamMapPeriod     = 2.0;    // /<agent>/map_team (cropped copy for other computers): at most
+                                       // every this many s; < 0: not published
+    double teamMapMargin     = 0.5;    // m of unknown kept around the seen cells in map_team
     double mapMargin         = 2.0;    // unknown margin around what was seen (m), so
                                        // Nav2 goals just past the explored area are on the map
     double cameraForward     = 0.21;   // camera ahead of the rear axle (m)
@@ -196,6 +199,8 @@ struct GridParams {
         p.odomFrame        = n->declare_parameter("grid.odom_frame", p.odomFrame);
         p.mapMargin        = n->declare_parameter("grid.map_margin", p.mapMargin);
         p.mapHalfSize      = n->declare_parameter("grid.map_half_size", p.mapHalfSize);
+        p.teamMapPeriod    = n->declare_parameter("grid.team_map_period", p.teamMapPeriod);
+        p.teamMapMargin    = n->declare_parameter("grid.team_map_margin", p.teamMapMargin);
         p.cameraForward    = n->declare_parameter("grid.camera_forward", p.cameraForward);
         p.cameraLeft       = n->declare_parameter("grid.camera_left", p.cameraLeft);
         p.scanRate         = n->declare_parameter("grid.scan_rate", p.scanRate);
@@ -229,6 +234,8 @@ public:
     {
         grid_pub_ = node_->create_publisher<nav_msgs::msg::OccupancyGrid>(
             agent + "/map", rclcpp::QoS(1).reliable().transient_local());
+        team_pub_ = node_->create_publisher<nav_msgs::msg::OccupancyGrid>(
+            agent + "/map_team", rclcpp::QoS(1).reliable().transient_local());
         // /<agent>/odom is the base driver's wheel odometry; this is the SLAM pose.
         odom_pub_ = node_->create_publisher<nav_msgs::msg::Odometry>(agent + "/orb_slam3/odom", 10);
         scan_pub_ = node_->create_publisher<sensor_msgs::msg::LaserScan>(
@@ -1409,6 +1416,45 @@ private:
             g.data[i] = l >= p_.occThreshold ? 100 : (l <= p_.freeThreshold ? 0 : -1);
         }
         grid_pub_->publish(g);
+        publishTeamMap(g);
+    }
+
+    // The same map for other computers (teammates' planners, the PC's view and recorder) on
+    // /<agent>/map_team: cropped to what was seen plus a margin, and at most every
+    // grid.team_map_period s. /<agent>/map keeps its fixed 20 x 20 m for this robot's own Nav2 (about
+    // 160 kB, ~1/s). Lab, 2 Dec 2026: three copies of that map per robot over the Wi-Fi (teammate, PC
+    // recorder, PC view) were a large share of the traffic that stalled the robots.
+    void publishTeamMap(const nav_msgs::msg::OccupancyGrid& g)
+    {
+        if (!team_pub_ || p_.teamMapPeriod < 0.0) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (have_team_ && std::chrono::duration<double>(now - last_team_).count() < p_.teamMapPeriod) return;
+        const int W = (int)g.info.width, H = (int)g.info.height;
+        int x0 = W, y0 = H, x1 = -1, y1 = -1;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+                if (g.data[(size_t)y * W + x] != -1) {
+                    x0 = std::min(x0, x); x1 = std::max(x1, x);
+                    y0 = std::min(y0, y); y1 = std::max(y1, y);
+                }
+        if (x1 < 0) return;                                     // nothing seen yet
+        const int m = (int)std::ceil(p_.teamMapMargin / g.info.resolution);
+        x0 = std::max(0, x0 - m); y0 = std::max(0, y0 - m);
+        x1 = std::min(W - 1, x1 + m); y1 = std::min(H - 1, y1 + m);
+        nav_msgs::msg::OccupancyGrid t;
+        t.header = g.header;
+        t.info = g.info;
+        t.info.width = (uint32_t)(x1 - x0 + 1);
+        t.info.height = (uint32_t)(y1 - y0 + 1);
+        t.info.origin.position.x = g.info.origin.position.x + x0 * g.info.resolution;
+        t.info.origin.position.y = g.info.origin.position.y + y0 * g.info.resolution;
+        t.data.resize((size_t)t.info.width * t.info.height);
+        for (int y = y0; y <= y1; ++y)
+            std::copy(g.data.begin() + (size_t)y * W + x0, g.data.begin() + (size_t)y * W + x1 + 1,
+                      t.data.begin() + (size_t)(y - y0) * t.info.width);
+        team_pub_->publish(t);
+        last_team_ = now;
+        have_team_ = true;
     }
 
     rclcpp::Node* node_;
@@ -1416,7 +1462,9 @@ private:
     const float fx_, fy_, cx_, cy_;
     const GridParams p_;
 
-    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_pub_;
+    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_pub_, team_pub_;
+    std::chrono::steady_clock::time_point last_team_{};
+    bool have_team_ = false;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
     rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr scan_pub_;
     std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_;

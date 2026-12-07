@@ -117,7 +117,7 @@ fi
 if $RECORD; then
     TOPICS=()
     for a in "${AGENTS[@]}"; do
-        TOPICS+=("/$a/map" "/$a/orb_slam3/odom" "/$a/orb_slam3/slam_metrics" "/$a/orb_slam3/ma_links"
+        TOPICS+=("/$a/map_team" "/$a/orb_slam3/odom" "/$a/orb_slam3/slam_metrics" "/$a/orb_slam3/ma_links"
                  "/ma_explore/$a/action" "/ma_explore/$a/goal" "/ma_explore/$a/known_map" "/$a/plan")
     done
     setsid ros2 bag record -o "$RUN/bag" "${TOPICS[@]}" /tf /tf_static > "$RUN/bag.log" 2>&1 &
