@@ -119,6 +119,7 @@ paths are kept but not used until the merge transform arrives.
 import csv
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 import os
 import time
 from collections import deque
@@ -280,6 +281,14 @@ class Planner(Node):
         ring = np.array([[math.cos(a), math.sin(a)] for a in np.linspace(0, 2 * math.pi, 60)])
         self.decider.decide([Robot(ring * 0.5, ring * 1.5, (0, 0, 0))] + [Robot(known=False)] * (self.team - 1), [], 0)
         self.get_logger().info(f'{self.me}: policy ready ({time.perf_counter() - t0:.1f} s warm-up)')
+        # The policy runs on a worker thread. Run inline it blocked this node for the whole decision (median
+        # 1.3 s, up to 4.5 s on the Jetsons; lab, 11 Dec 2026): the pose then looked older than pose_timeout,
+        # so right after nearly every decision the planner took itself for lost and dropped the goal it had
+        # just sent (24 of 29 and 32 of 37 "lost" events). Now pose, heartbeat and Nav2 callbacks keep coming;
+        # a decision whose situation changed while it ran (lost, base driver down, unsticking) is dropped.
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='decide')
+        self.pending = None                               # the decision being computed
+        self.dgen = 0                                     # bumped when a pending decision no longer applies
 
         self.grid, self.pose, self.goal_of, self.merge = {}, {}, {}, {}
         self.trails = {a: [] for a in self.agents}       # each robot's path, in its own map_nav
@@ -373,6 +382,7 @@ class Planner(Node):
         self.create_timer(0.5, self.tick)
         self.create_timer(0.1, self.recovery_tick)
         self.create_timer(0.1, self.unstick_tick)
+        self.create_timer(0.05, self.poll_decision)
         self.get_logger().info(f'{self.me}: planner "{policy}" ({"learned" if learned else "rule-based"}) on {device}, '
                                f'team {self.agents}; goal stand-off {self.decider.cfg.goal_standoff * 0.1:.1f} m, '
                                f'goal clearance {self.decider.goal_clearance * 0.1:.1f} m, escape radius '
@@ -617,6 +627,7 @@ class Planner(Node):
         if never or (self.driver is not None and (not self.driver[0] or now - self.driver[1] > 2.0)):
             if not self.driver_down:              # the safety gate has stopped the car and cancelled the goal
                 self.driver_down = True
+                self.dgen += 1
                 self.get_logger().error(
                     f'{self.me}: NO BASE DRIVER: no heartbeat since the start (the jetracer driver is not running)'
                     if never else f'{self.me}: base driver not responding (motor board unplugged?)')
@@ -631,6 +642,7 @@ class Planner(Node):
         if self.is_lost(now):
             if self.lost_since is None:           # the safety gate has stopped the car and cancelled the goal
                 self.lost_since = now
+                self.dgen += 1
                 self.slam_event('lost', 0.0)
                 self.get_logger().warn(f'{self.me}: no SLAM pose (tracking lost): not deciding until it is back')
             return
@@ -678,6 +690,8 @@ class Planner(Node):
                 self.settle_until, self.confirm = None, None
                 self.decide('correction came' if ok else 'settled')
             return
+        if self.pending is not None:                # a decision is being computed: it decides
+            return
         if self.goal is None:
             reason = 'no goal' if now >= self.next_ok else None
         elif self.decide_on == 'events':
@@ -719,19 +733,53 @@ class Planner(Node):
         return None
 
     def decide(self, reason):
+        """Start a decision on the worker thread (poll_decision applies it); nothing if one is running."""
+        if self.pending is not None:
+            return
         now = time.monotonic()
         self.blocked = [b for b in self.blocked if b[2] > now]
         robots = [self.robot(self.me)] + [self.robot(a) for a in self.others]
         robots += [Robot(known=False)] * (self.team - len(robots))
-        res = self.decider.decide(robots, self.trail, self.mission_t(),
-                                  blocked=[(b[0], b[1], b[3]) for b in self.blocked], tick=self.tick_now())
+        blocked = [(b[0], b[1], b[3]) for b in self.blocked]
+        reoffer = ([(b[0], b[1], b[3]) for b in self.reoffer_blocks()]
+                   if any(b[4] == 'reached' for b in self.blocked) else None)
+        fut = self.pool.submit(self.decide_work, robots, list(self.trail), self.mission_t(), blocked, reoffer,
+                               self.tick_now())
+        self.pending = {'fut': fut, 'reason': reason, 'gen': self.dgen, 'robots': robots, 't0': now}
+
+    def decide_work(self, robots, trail, t, blocked, reoffer, tick):
+        """The policy (worker thread; only it touches the Decider while a decision is pending)."""
+        res = self.decider.decide(robots, trail, t, blocked=blocked, tick=tick)
         n_goals = res['n_candidates'] - (1 if self.decider.env.n_fixed() == 2 else 0)
-        if n_goals <= 0 and any(b[4] == 'reached' for b in self.blocked):
+        if n_goals <= 0 and reoffer is not None:
             # only goals near ones just reached are left: offer them again rather than stand still
             # (stand-off goals are often near where the car is; real robot, 13 October)
-            res = self.decider.decide(robots, self.trail, self.mission_t(), tick=self.tick_now(),
-                                      blocked=[(b[0], b[1], b[3]) for b in self.reoffer_blocks()])
+            res = self.decider.decide(robots, trail, t, tick=tick, blocked=reoffer)
             n_goals = res['n_candidates'] - (1 if self.decider.env.n_fixed() == 2 else 0)
+        res['n_goals'] = n_goals
+        return res
+
+    def poll_decision(self):
+        """Apply a finished decision, unless what it was for has changed (then it is dropped)."""
+        p = self.pending
+        if p is None or not p['fut'].done():
+            return
+        self.pending = None
+        try:
+            res = p['fut'].result()
+        except Exception as ex:                   # keep the planner alive; the next tick decides again
+            self.get_logger().error(f'{self.me}: decision failed: {ex!r}')
+            return
+        if (p['gen'] != self.dgen or self.lost_since is not None or self.driver_down or not self.enabled
+                or self.unsticking()):
+            self.get_logger().info(f'{self.me}: decision ({p["reason"]}) dropped: the situation changed '
+                                   f'while it was computed ({res["ms"]:.0f} ms)')
+            return
+        self.apply_decision(p['reason'], p['robots'], res)
+
+    def apply_decision(self, reason, robots, res):
+        now = time.monotonic()
+        n_goals = res['n_goals']
         self.t_decisions += 1
         self.last_xy, self.last_t = self.pose[self.me][:2], now
         if n_goals <= 0:
@@ -1097,8 +1145,12 @@ class Planner(Node):
             # the last N failures, not all in the window: an older failure elsewhere (before a back-up)
             # kept the car "moving" while 6 goals failed at one spot (lab, 23 Nov)
             last = list(self.aborts)[-self.unstick_aborts:]
-            if (len(last) >= self.unstick_aborts
-                    and all(math.dist(a[1], xy) < self.unstick_move for a in last)):
+            # A wedged car (its outline into an obstacle on its own grid: Nav2's "start in lethal") does not
+            # wait for more failures: every goal fails there, and the policy's WAITs between them only add
+            # time (lab, 11 Dec 2026: 3 failures took 79 s, the car stood still 136 s in all).
+            wedged = self.escape_on and self.wedge() is not None
+            if wedged or (len(last) >= self.unstick_aborts
+                          and all(math.dist(a[1], xy) < self.unstick_move for a in last)):
                 while len(self.aborts) > self.unstick_aborts:   # unstuck() reports these
                     self.aborts.popleft()
                 self.unstuck(now)
@@ -1112,6 +1164,7 @@ class Planner(Node):
                 self.get_logger().warn(f'{self.me}: costmap clearing service {c.srv_name} not available')
 
     def unstuck(self, now, test=False):
+        self.dgen += 1                                  # a decision being computed no longer applies
         u, first = self.unstick, (self.aborts[0][0] if self.aborts else now)
         if self.goal_handle is not None and self.goal is not None:   # Nav2 must not drive meanwhile
             self.goal_seq += 1                                         # (the cancel is not a failure)
@@ -1124,13 +1177,20 @@ class Planner(Node):
         u['t'] = now
         n = len(self.aborts)
         self.aborts.clear()
-        what = 'test' if test else f'{n} goals aborted in {now - first:.0f} s without moving'
+        what = ('test' if test else f'{n} goal{"s" if n != 1 else ""} aborted in {now - first:.0f} s without moving')
         # the goals that failed while stuck failed because of the walls, not because of where they are
         self.blocked = [b for b in self.blocked if not (b[4] == 'failed' and b[2] - self.block_time >= first - 1.0)]
         esc = self.wedge() if (self.escape_on and u['step'] <= 2) else None
         if esc is not None and self.start_escape(esc, f"{'stuck' if u['step'] == 1 else 'stuck again'} ({what})"):
             self.clear_costmaps()
-        elif u['step'] == 1:
+            return
+        if esc is not None and u['step'] == 1:
+            # wedged with no arc out: the obstacle is on the car's own grid (Nav2's static layer), so
+            # clearing the costmaps changes nothing; retracing the path driven in is what got the car out
+            # (lab, 11 Dec 2026: 60 s later, at step 2). Go to that step now.
+            u['step'] = 2
+            what += '; wedged with no arc out'
+        if u['step'] == 1:
             self.clear_costmaps()
             self.slam_event('stuck_clear', 0.0)
             self.get_logger().warn(f'{self.me}: stuck ({what}): cleared the costmaps')
@@ -1144,7 +1204,7 @@ class Planner(Node):
                 return
             u.update(bt=bt, t_drive=now, check=(now, self.wheel_hist[-1][1:3]))
             self.slam_event('stuck_backup', 0.0)
-            self.get_logger().warn(f'{self.me}: stuck again ({what}): retracing {bt.length:.2f} m of the path driven '
+            self.get_logger().warn(f'{self.me}: stuck ({what}): retracing {bt.length:.2f} m of the path driven '
                                    f'({"forwards: it was driven in reverse" if bt.sign > 0 else "in reverse"}), '
                                    'then clearing the costmaps')
         else:
@@ -1311,6 +1371,7 @@ class Planner(Node):
         self.goal_pub.publish(m)
 
     def shutdown(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
         if self.goal_handle is not None:
             try:
                 self.goal_handle.cancel_goal_async()

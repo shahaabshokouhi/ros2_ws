@@ -285,8 +285,19 @@ public:
 
             rclcpp::SubscriptionOptions track_opts;
             track_opts.callback_group = tracking_cbg_;
-            color_sub_.subscribe(this, color_topic, rmw_qos_profile_default, track_opts);
-            depth_sub_.subscribe(this, depth_topic, rmw_qos_profile_default, track_opts);
+            // image_queue: frames each camera subscription keeps while tracking
+            // is busy. Tracking runs inside the sync callback, so with the
+            // default depth 10 a robot tracking at 6-12 Hz from a 30 Hz camera
+            // always took the OLDEST of up to 10 waiting frames: the pose was
+            // 0.47 s old on the robots (lab, 8 and 11 Dec 2026: frames.csv wall
+            // minus stamp) while tracking itself took 35-55 ms. Depth 1 keeps
+            // only the newest frame, so tracking always works on the present.
+            // Replays that must process every frame pass image_queue:=10.
+            image_queue_ = this->declare_parameter<int>("image_queue", 1);
+            rmw_qos_profile_t img_qos = rmw_qos_profile_default;
+            img_qos.depth = (size_t)std::max(1, image_queue_);
+            color_sub_.subscribe(this, color_topic, img_qos, track_opts);
+            depth_sub_.subscribe(this, depth_topic, img_qos, track_opts);
 
             using std::placeholders::_1;
             // Left in the node's default callback group -> handled by the
@@ -1855,6 +1866,7 @@ private:
     rclcpp::Publisher<orbslam3_msgs::msg::MapPointArray>::SharedPtr mappoint_pub_;
     rclcpp::Publisher<orbslam3_msgs::msg::MapPoint>::SharedPtr single_mappoint_pub_;
 
+    int image_queue_ = 1;                                               // camera subscription depth
     message_filters::Subscriber<sensor_msgs::msg::Image> color_sub_;
     message_filters::Subscriber<sensor_msgs::msg::Image> depth_sub_;   // stereo: the right image
     bool stereo_ = false;

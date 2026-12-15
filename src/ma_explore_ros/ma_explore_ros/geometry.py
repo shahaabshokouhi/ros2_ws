@@ -66,6 +66,19 @@ def _relax(D, block):
     return torch.where(block, torch.full((), INF, device=D.device), N)
 
 
+def _relax_shift(D, block):
+    """_relax with shifted slices instead of max-pools: the same numbers (bit for bit), and on the CPU about
+    9x faster (22 vs 189 ms for a lab-sized field on 2 cores). The planner on the robot decides on the
+    CPU, where the pooled version made a decision take about 1 s (lab, 11 Dec 2026)."""
+    H, W = D.shape[1:]
+    P = F.pad(D[:, None], (1, 1, 1, 1), value=INF)[:, 0]
+    c = lambda dy, dx: P[:, 1 + dy:1 + dy + H, 1 + dx:1 + dx + W]     # noqa: E731  the neighbour at (dy, dx)
+    m4 = torch.minimum(torch.minimum(c(-1, 0), c(1, 0)), torch.minimum(c(0, -1), c(0, 1)))
+    m8 = torch.minimum(torch.minimum(c(-1, -1), c(-1, 1)), torch.minimum(c(1, -1), c(1, 1)))
+    N = torch.minimum(D, torch.minimum(m4 + 1.0, torch.minimum(m4, m8) + SQRT2))
+    return torch.where(block, torch.full((), INF, device=D.device), N)
+
+
 _RELAX = None
 
 
@@ -89,7 +102,7 @@ def distance_field(passable, sources, max_iter=None, check_every=8):
                     torch.full((), INF, device=passable.device)).float()
     block = (~passable) & (~sources)
     max_iter = max_iter or 3 * (H + W)
-    relax = _compiled_relax()
+    relax = _relax_shift if passable.device.type == 'cpu' else _compiled_relax()   # GPU (training): unchanged
     for it in range(0, max_iter, check_every):
         prev = D
         for _ in range(check_every):
