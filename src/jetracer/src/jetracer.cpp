@@ -374,8 +374,15 @@ private:
       odom_initialized_ = true;
     }
 
-    double px = raw_px - odom_offset_x_;
-    double py = raw_py - odom_offset_y_;
+    // The board integrates x, y and yaw from its own power-on. Start all three at
+    // zero here, and turn x/y with the yaw: subtracting the yaw alone left x/y in
+    // the board's old frame, so the odometry moved at the board's start heading to
+    // the way the car points (lab, 17 Dec 2026: -85 and -111 deg on boards not
+    // power-cycled since the run before; a provisional map was placed 71 cm off).
+    const double dx = raw_px - odom_offset_x_, dy = raw_py - odom_offset_y_;
+    const double c0 = std::cos(odom_offset_yaw_), s0 = std::sin(odom_offset_yaw_);
+    double px = c0 * dx + s0 * dy;
+    double py = -s0 * dx + c0 * dy;
     double pyaw = raw_pyaw - odom_offset_yaw_;
 
     odom.pose.pose.position.x = px;

@@ -74,9 +74,13 @@ spot free again, and the car's Nav2 recoveries never clear the costmaps. Then:
 2. stuck again within `unstick_reset` s: back up `unstick_back` m along the path
    just driven (known free; wheel odometry), clear again, decide;
 3. stuck again: log that it needs help; start over after `unstick_reset` s.
+A spell also starts over at step 1 once the car has moved `unstick_moved` m from where the last spell was,
+reached a goal, or lost tracking (lab, 17 Dec 2026: without that a car that had driven on for minutes went
+straight to "needs help", and a wedged one never tried its escape again). Goals that fail in the first
+`unstick_grace` s after Nav2 first accepts one do not count (Nav2's servers time out while they start up).
 A wedged car -- its outline, on its own grid (/<agent>/map), closer than
 `escape_target` m to an obstacle, so Nav2 finds its start "in lethal" and its
-back-up will not move -- escapes instead, from step 1 on: it drives the shortest
+back-up will not move -- escapes instead, at any step: it drives the shortest
 short arc (forward or in reverse, recovery.WedgeEscape) that brings the outline
 out to `escape_target` m without coming closer to an obstacle or entering
 unknown ground, in up to `escape_segments` arcs at `escape_speed`, directly on
@@ -220,6 +224,9 @@ class Planner(Node):
         self.unstick_move = p('unstick_move', 0.15)          # m: moved less than this while the goals failed
         self.unstick_back = p('unstick_back', 0.3)           # m backed up in step 2
         self.unstick_reset = p('unstick_reset', 120.0)       # s: a later stuck spell starts again at step 1
+        self.unstick_moved = p('unstick_moved', 0.5)         # m: ... and so does one this far from the last spell
+        self.unstick_grace = p('unstick_grace', 30.0)        # s after Nav2 first accepts a goal: failures not counted
+        self.nav2_since = None                               # when Nav2 first accepted a goal (monotonic)
         self.unstick_test_at = p('unstick_test_at', -1.0)    # testing: act as if stuck this many s after the start
         # wedged car (module docstring): drive out on the car's own grid; Nav2 cannot plan from inside the inflation
         self.escape_on = p('escape', True)
@@ -230,7 +237,7 @@ class Planner(Node):
         self.escape_scan_stop = p('escape_scan_stop', 0.12)  # m: forward segment stops at an obstacle this close ahead
         self.scan_front = (math.inf, -1e9)                   # (nearest range within 40 deg ahead, wall time)
         self.aborts = deque()                                 # (time, xy) of recent aborted goals
-        self.unstick = {'step': 0, 't': -1e9, 'bt': None, 'esc': None}
+        self.unstick = {'step': 0, 't': -1e9, 'bt': None, 'esc': None, 'xy': None}
         # close enough: a car within near_dist m of its goal for near_s s counts as there, even if Nav2 is
         # still manoeuvring to match the goal heading (a car cannot turn on the spot; Isaac, 13 October)
         self.near_dist = p('near_dist', 0.15)
@@ -643,6 +650,7 @@ class Planner(Node):
             if self.lost_since is None:           # the safety gate has stopped the car and cancelled the goal
                 self.lost_since = now
                 self.dgen += 1
+                self.unstick_settle()                 # the next stuck spell is about a new place in a new map
                 self.slam_event('lost', 0.0)
                 self.get_logger().warn(f'{self.me}: no SLAM pose (tracking lost): not deciding until it is back')
             return
@@ -669,6 +677,7 @@ class Planner(Node):
                 self.get_logger().info(f'{self.me}: at ({self.goal[0]:.2f}, {self.goal[1]:.2f}) within '
                                        f'{math.dist(xy, self.goal):.2f} m for {self.near_s:.0f} s: counted as reached')
                 self.blocked.append((self.goal[0], self.goal[1], now + self.block_time, 0.15, 'reached'))
+                self.unstick_settle()
                 self.on_reached(self.goal)
                 if self.goal_handle is not None:
                     self.goal_seq += 1                      # the cancel must not look like a failure
@@ -1050,6 +1059,8 @@ class Planner(Node):
             self.fail(goal, 'rejected')
             return
         self.goal_handle = h
+        if self.nav2_since is None:
+            self.nav2_since = time.monotonic()
         h.get_result_async().add_done_callback(lambda f: self.on_result(f, seq, goal))
 
     def on_result(self, fut, seq, goal):
@@ -1063,6 +1074,7 @@ class Planner(Node):
                 # A reached goal is not offered again for a while: with a forward camera a
                 # frontier the car stands on can stay a frontier (training's sensor saw all around).
                 self.blocked.append((goal[0], goal[1], time.monotonic() + self.block_time, 0.15, 'reached'))
+                self.unstick_settle()
                 self.on_reached(goal)
                 x, y, yaw = self.pose[self.me]
                 msg = f'{self.me}: reached ({goal[0]:.2f}, {goal[1]:.2f}) at {math.dist((x, y), goal):.2f} m'
@@ -1137,6 +1149,8 @@ class Planner(Node):
         self.blocked.append((goal[0], goal[1], now + self.block_time, 0.3, 'failed'))
         self.goal = None
         self.publish_goal()
+        if self.nav2_since is None or now - self.nav2_since < self.unstick_grace:
+            return                     # Nav2 starting up: its servers time out (lab, 17 Dec 2026), the car is not stuck
         if self.unstick_on and self.me in self.pose:
             xy = self.pose[self.me][:2]
             self.aborts.append((now, xy))
@@ -1163,6 +1177,13 @@ class Planner(Node):
             else:
                 self.get_logger().warn(f'{self.me}: costmap clearing service {c.srv_name} not available')
 
+    def unstick_settle(self):
+        """The car is out of its stuck spell (it reached a goal, or lost tracking): the next spell starts at
+        step 1. Not while the stuck layer is driving (back-up or escape)."""
+        u = self.unstick
+        if u['bt'] is None and u['esc'] is None:
+            u['step'], u['xy'] = 0, None
+
     def unstuck(self, now, test=False):
         self.dgen += 1                                  # a decision being computed no longer applies
         u, first = self.unstick, (self.aborts[0][0] if self.aborts else now)
@@ -1171,17 +1192,22 @@ class Planner(Node):
             self.goal_handle.cancel_goal_async()
             self.goal = None
             self.publish_goal()
-        if now - u['t'] > self.unstick_reset:
+        xy = self.pose[self.me][:2] if self.me in self.pose else None
+        if now - u['t'] > self.unstick_reset or (xy is not None and u['xy'] is not None
+                                                 and math.dist(xy, u['xy']) > self.unstick_moved):
             u['step'] = 0
         u['step'] += 1
-        u['t'] = now
+        u['t'], u['xy'] = now, xy
         n = len(self.aborts)
         self.aborts.clear()
         what = ('test' if test else f'{n} goal{"s" if n != 1 else ""} aborted in {now - first:.0f} s without moving')
         # the goals that failed while stuck failed because of the walls, not because of where they are
         self.blocked = [b for b in self.blocked if not (b[4] == 'failed' and b[2] - self.block_time >= first - 1.0)]
-        esc = self.wedge() if (self.escape_on and u['step'] <= 2) else None
-        if esc is not None and self.start_escape(esc, f"{'stuck' if u['step'] == 1 else 'stuck again'} ({what})"):
+        # a wedged car escapes at any step: every goal fails there, and the arc is short and keeps clear
+        # (lab, 17 Dec 2026: at step 3 a wedged car only logged "needs help" for 140 s)
+        esc = self.wedge() if self.escape_on else None
+        label = {1: 'stuck', 2: 'stuck again'}.get(u['step'], 'still stuck')
+        if esc is not None and self.start_escape(esc, f'{label} ({what})'):
             self.clear_costmaps()
             return
         if esc is not None and u['step'] == 1:

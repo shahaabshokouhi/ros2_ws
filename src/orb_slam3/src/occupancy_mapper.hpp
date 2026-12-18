@@ -73,8 +73,11 @@
 //               map has not seen; at the merge they get their true poses. A
 //               loss inside a provisional map chains (new <- provisional <-
 //               main). If the odometry jumped or stopped during the gap (motor
-//               board reconnected), the new map is not placed (the car is held
-//               as before). Keyframes of a provisional map are not shared
+//               board reconnected), or moved sideways to the car's own heading
+//               by more than grid.bridge_max_side_deg (a car cannot: the
+//               odometry is broken; lab, 17 Dec 2026, the driver's x/y frame
+//               was turned 85-111 deg and a map was placed 71 cm off), the new
+//               map is not placed (the car is held as before). Keyframes of a provisional map are not shared
 //               with other robots (MA.cc shares the main map only) until the
 //               merge. /<agent>/orb_slam3/provisional (Bool, latched) says
 //               whether the pose is provisional; the merge logs how far off
@@ -167,6 +170,7 @@ struct GridParams {
     double bridgeMinTime     = 1.0;    // ... once it has tracked this long without a break (s)
     std::string bridgeHeading = "imu"; // heading across the gap: "imu" or "wheels"
     int    anchorMinPoints   = 100;    // tracked points the anchor frame before a loss should have
+    double bridgeMaxSideDeg  = 30.0;   // odometry across the gap more sideways than this: not placed
     // The launch started the base driver (jetracer): its heartbeat must come. Without
     // this (simulation) a missing heartbeat is normal and only a seen one is checked.
     bool   expectDriver      = false;
@@ -212,6 +216,7 @@ struct GridParams {
         p.bridge           = n->declare_parameter("grid.bridge", p.bridge);
         p.bridgeMinPoints  = n->declare_parameter("grid.bridge_min_points", p.bridgeMinPoints);
         p.bridgeMinTime    = n->declare_parameter("grid.bridge_min_time", p.bridgeMinTime);
+        p.bridgeMaxSideDeg = n->declare_parameter("grid.bridge_max_side_deg", p.bridgeMaxSideDeg);
         p.bridgeHeading    = n->declare_parameter("grid.bridge_heading", p.bridgeHeading);
         p.anchorMinPoints  = n->declare_parameter("grid.bridge_anchor_min_points", p.anchorMinPoints);
         p.expectDriver     = n->declare_parameter("grid.expect_driver", p.expectDriver);
@@ -646,7 +651,9 @@ private:
     // One odometry sample: the base driver's wheel pose (x, y, yaw), and the
     // same path re-integrated with the IMU heading (xi, yi, yawi; yawi is
     // unwrapped). Without IMU both are the same.
-    struct Odo { double t, x, y, yaw, xi, yi, yawi; };
+    // lon / lat: path so far along / across the car's own heading (each step in the body frame, summed
+    // as absolute values): a car moves along its heading, so a large lat means broken odometry.
+    struct Odo { double t, x, y, yaw, xi, yi, yawi; double lon = 0.0, lat = 0.0; };
 
     static double yawOf(const geometry_msgs::msg::Quaternion& q)
     {
@@ -692,6 +699,7 @@ private:
                     "[grid] wheel odometry jumped (%.2f m, %.0f deg in %.2f s): no provisional map "
                     "can be placed across this", std::hypot(dx, dy), dyaw * 180.0 / M_PI, t - p.t);
                 o.xi = p.xi; o.yi = p.yi; o.yawi = p.yawi;
+                o.lon = p.lon; o.lat = p.lat;
             } else {
                 // The board's own step in its body frame, then turned by the
                 // chosen heading (IMU when fresh at both ends, else wheels).
@@ -703,6 +711,8 @@ private:
                 o.xi = p.xi + std::cos(hi) * bx - std::sin(hi) * by;
                 o.yi = p.yi + std::sin(hi) * bx + std::cos(hi) * by;
                 o.yawi = p.yawi + dh;
+                o.lon = p.lon + std::fabs(bx);
+                o.lat = p.lat + std::fabs(by);
             }
         }
         imuAtLastOdo_ = imuFresh;
@@ -733,6 +743,8 @@ private:
         out = {t, a.x + f * (b.x - a.x), a.y + f * (b.y - a.y),
                a.yaw + f * std::remainder(b.yaw - a.yaw, 2.0 * M_PI),
                a.xi + f * (b.xi - a.xi), a.yi + f * (b.yi - a.yi), a.yawi + f * (b.yawi - a.yawi)};
+        out.lon = a.lon + f * (b.lon - a.lon);
+        out.lat = a.lat + f * (b.lat - a.lat);
         return true;
     }
 
@@ -1119,6 +1131,19 @@ private:
                 r.why = "the wheel odometry jumped or stopped during the gap (motor board reconnected?)";
                 why = r.why;
                 return false;
+            }
+            {
+                const double lon = r.wb.lon - r.a.w.lon, lat = r.wb.lat - r.a.w.lat;
+                if (lon + lat > 0.05 && lat > std::tan(p_.bridgeMaxSideDeg * M_PI / 180.0) * lon) {
+                    char b[220];
+                    std::snprintf(b, sizeof b, "the wheel odometry moved sideways across the gap (%.2f m across "
+                                  "the car's heading, %.2f m along it): broken odometry, so it cannot place the "
+                                  "new map", lat, lon);
+                    r.valid = false;
+                    r.why = b;
+                    why = r.why;
+                    return false;
+                }
             }
             const long pts = (long)cur->MapPointsInMap();
             if (pts < p_.bridgeMinPoints || t - r.okSince < p_.bridgeMinTime) {
